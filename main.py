@@ -1,6 +1,5 @@
-import sqlite3
-from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path
+
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request
@@ -8,55 +7,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-# Database file lives next to main.py and is created automatically on first run
-DB_PATH = Path(__file__).parent / "tasks.db"
+from repositories.postgres_repository import PostgresRepository
+from services.task_service import TaskService
 
-SEED_TASKS = [
-    ("Study Python", 0),
-    ("Buy Milk", 1),
-    ("Exercise", 0),
-]
-
-
-# ---------- Data layer ----------
-@contextmanager
-def get_db():
-    """Open a connection, commit on success, always close."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def init_db():
-    """Create the table if missing and seed 3 tasks only when it is empty."""
-    with get_db() as db:
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                id    INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                done  BOOLEAN NOT NULL DEFAULT 0
-            )
-            """
-        )
-        count = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-        if count == 0:
-            db.executemany("INSERT INTO tasks (title, done) VALUES (?, ?)", SEED_TASKS)
-
-
-def row_to_task(row: sqlite3.Row) -> dict:
-    return {"id": row["id"], "title": row["title"], "done": bool(row["done"])}
-
-
-# ---------- API layer ----------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
+    repository = PostgresRepository()
+    app.state.task_service = TaskService(repository)
     yield
+
 
 
 app = FastAPI(lifespan=lifespan)
@@ -71,18 +30,29 @@ class TaskUpdate(BaseModel):
     done: Optional[bool] = None
 
 
+def get_service(request: Request):
+    return request.app.state.task_service
+
+
 def not_found():
-    return JSONResponse(status_code=404, content={"error": "Task not found"})
+    return JSONResponse(
+        status_code=404,
+        content={"error": "Task not found"}
+    )
 
 
 def bad_request(message: str):
-    return JSONResponse(status_code=400, content={"error": message})
+    return JSONResponse(
+        status_code=400,
+        content={"error": message}
+    )
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError):
-    # Assignment requires 400 (not FastAPI's default 422) for invalid requests
-    return bad_request("Invalid request: a valid 'title' (text) is required")
+    return bad_request(
+        "Invalid request: a valid 'title' (text) is required"
+    )
 
 
 @app.get("/")
@@ -93,6 +63,7 @@ def home():
         "endpoints": ["/tasks", "/tasks/{id}", "/stats", "/health"],
     }
 
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -100,98 +71,67 @@ def health():
 
 @app.get("/tasks")
 def get_tasks(
+    request: Request,
     search: Optional[str] = None,
     done: Optional[bool] = None,
     sort: Optional[str] = None,
 ):
-    query = "SELECT id, title, done FROM tasks"
-    clauses, params = [], []
-
-    if search:  # GET /tasks?search=milk
-        clauses.append("title LIKE ?")
-        params.append(f"%{search}%")
-    if done is not None:  # GET /tasks?done=true
-        clauses.append("done = ?")
-        params.append(1 if done else 0)
-    if clauses:
-        query += " WHERE " + " AND ".join(clauses)
-
-    # GET /tasks?sort=title -> alphabetical, otherwise by id
-    query += " ORDER BY title COLLATE NOCASE" if sort == "title" else " ORDER BY id"
-
-    with get_db() as db:
-        rows = db.execute(query, params).fetchall()
-    return [row_to_task(r) for r in rows]
+    service = get_service(request)
+    return service.get_tasks(search, done, sort)
 
 
 @app.get("/stats")
-def stats():
-    with get_db() as db:
-        row = db.execute(
-            """
-            SELECT COUNT(*) AS total,
-                   COALESCE(SUM(done), 0) AS completed
-            FROM tasks
-            """
-        ).fetchone()
-    return {
-        "total": row["total"],
-        "completed": row["completed"],
-        "pending": row["total"] - row["completed"],
-    }
+def stats(request: Request):
+    return get_service(request).get_stats()
 
 
 @app.get("/tasks/{task_id}")
-def get_task(task_id: int):
-    with get_db() as db:
-        row = db.execute(
-            "SELECT id, title, done FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-    if row is None:
+def get_task(task_id: int, request: Request):
+    task = get_service(request).get_task(task_id)
+
+    if task is None:
         return not_found()
-    return row_to_task(row)
+
+    return task
 
 
 @app.post("/tasks", status_code=201)
-def create_task(task: TaskCreate):
-    title = task.title.strip()
-    if not title:
-        return bad_request("Title cannot be empty")
-
-    with get_db() as db:
-        cur = db.execute("INSERT INTO tasks (title, done) VALUES (?, 0)", (title,))
-        new_id = cur.lastrowid
-    return {"id": new_id, "title": title, "done": False}
+def create_task(task: TaskCreate, request: Request):
+    try:
+        return get_service(request).create_task(task.title)
+    except ValueError as exc:
+        return bad_request(str(exc))
 
 
 @app.put("/tasks/{task_id}")
-def update_task(task_id: int, update: TaskUpdate):
+def update_task(
+    task_id: int,
+    update: TaskUpdate,
+    request: Request
+):
     if update.title is None and update.done is None:
         return bad_request("Provide 'title' and/or 'done' to update")
-    if update.title is not None and not update.title.strip():
-        return bad_request("Title cannot be empty")
 
-    with get_db() as db:
-        row = db.execute(
-            "SELECT id, title, done FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        if row is None:
-            return not_found()
-
-        new_title = update.title.strip() if update.title is not None else row["title"]
-        new_done = int(update.done) if update.done is not None else row["done"]
-
-        db.execute(
-            "UPDATE tasks SET title = ?, done = ? WHERE id = ?",
-            (new_title, new_done, task_id),
+    try:
+        task = get_service(request).update_task(
+            task_id,
+            update.title,
+            update.done
         )
-    return {"id": task_id, "title": new_title, "done": bool(new_done)}
+    except ValueError as exc:
+        return bad_request(str(exc))
+
+    if task is None:
+        return not_found()
+
+    return task
 
 
 @app.delete("/tasks/{task_id}")
-def delete_task(task_id: int):
-    with get_db() as db:
-        cur = db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        if cur.rowcount == 0:
-            return not_found()
+def delete_task(task_id: int, request: Request):
+    deleted = get_service(request).delete_task(task_id)
+
+    if not deleted:
+        return not_found()
+
     return {"message": f"Task {task_id} deleted"}

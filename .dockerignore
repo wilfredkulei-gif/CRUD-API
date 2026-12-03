@@ -1,0 +1,25 @@
+
+# Python virtual environments and cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Git and editor files
+.git/
+.vscode/
+
+# Local databases and archives
+*.db
+*.zip
+
+# Screenshots are documentation assets
+# Keep them available in the project repository,
+# but exclude them from the Docker image.
+screenshots/

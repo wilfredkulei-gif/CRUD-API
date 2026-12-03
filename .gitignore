@@ -1,11 +1,19 @@
-# Python virtual environment
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
 venv/
+.venv/
 
-# Python cache
+# Python cache and testing
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
 
-# SQLite database
+# Local SQLite database
 tasks.db
 
 # Temporary Microsoft Word files
@@ -13,3 +21,8 @@ tasks.db
 
 # Local ZIP archive
 task_api_sqlite.zip
+# Local editor configuration
+.vscode/
+
+# Backup files
+main_backup.py
